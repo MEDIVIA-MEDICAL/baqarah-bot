@@ -4,7 +4,7 @@
 
 const sheets = require('../lib/sheets');
 const telegram = require('../lib/telegram');
-const { deliverFirstPage, communityLine } = require('../lib/daily');
+const { deliverFirstPage, communityLine, sendExamLinks } = require('../lib/daily');
 
 // ملفات اختيارية: لو الملف مش مرفوع على GitHub البوت بيشتغل عادي من غيره والأمر بتاعه بس ما بيشتغلش.
 // (لازم يفضل require بالاسم الصريح عشان Vercel يضمّ الملف.)
@@ -410,6 +410,73 @@ async function getPreviewQuizzes(pageKey) {
   const isMilestone = /^m/i.test(pageKey);
   const page = pageKey.replace(/^m/i, '');
   return isMilestone ? sheets.getMilestoneQuizRows(page) : sheets.getQuizRowsForPage(page);
+}
+
+function describeMedia(msg) {
+  if (msg.photo && msg.photo.length) {
+    return { type: 'photo', label: 'الصورة', fileId: msg.photo[msg.photo.length - 1].file_id };
+  }
+  if (msg.document) return { type: 'document', label: 'الملف', fileId: msg.document.file_id };
+  if (msg.video) return { type: 'video', label: 'الفيديو', fileId: msg.video.file_id };
+  if (msg.audio) return { type: 'audio', label: 'الصوت', fileId: msg.audio.file_id };
+  return null;
+}
+
+// /updatemenus -> يحدّث أزرار القايمة المثبتة عند كل المستخدمين (بعد ما تضيفي قسم جديد في تاب Pinned)
+//   /updatemenus                 معاينة
+//   /updatemenus confirm         تنفيذ (بيعدّل أزرار الرسالة المثبتة الموجودة، من غير رسايل جديدة)
+//   /updatemenus confirm resend  وكمان يبعت قايمة جديدة (من غير إشعار) للي مالوش قايمة مثبتة
+async function handleOwnerUpdateMenus(chatId, args) {
+  sheets.clearTabCache();
+  const config = await sheets.getPinnedConfig();
+  if (!config) {
+    await telegram.sendMessage(chatId, 'مفيش قايمة مثبتة متعرّفة في تاب Pinned 🌿');
+    return;
+  }
+  const users = (await sheets.getAllUsers()).filter((u) => u.chatId);
+  if (users.length > 600) {
+    await telegram.sendMessage(chatId, `العدد (${users.length}) أكبر من 600. لازم نقسّمه، قوليلي.`);
+    return;
+  }
+  const lower = args.map((a) => String(a).toLowerCase());
+  if (!lower.includes('confirm')) {
+    await telegram.sendMessage(
+      chatId,
+      `🔄 هتتحدّث القايمة المثبتة عند <b>${users.length}</b> مستخدم (عدد الأقسام: ${config.sections.length} + زرار صفحة اليوم).\n` +
+        'بيعدّل أزرار الرسالة المثبتة الموجودة بس، ومش بيبعت رسايل جديدة.\n\n' +
+        'لو متأكدة اكتبي: /updatemenus confirm\n' +
+        'ولو عايزة كمان يبعت قايمة جديدة (من غير إشعار) للي مالوش قايمة مثبتة: /updatemenus confirm resend'
+    );
+    return;
+  }
+
+  const resend = lower.includes('resend');
+  const counts = { updated: 0, same: 0, no_pinned: 0, failed: 0, resent: 0 };
+  let cursor = 0;
+  async function worker() {
+    while (true) {
+      const i = cursor++;
+      if (i >= users.length) return;
+      const status = await telegram.refreshPinnedKeyboard(users[i].chatId, config);
+      counts[status] += 1;
+      if (status === 'no_pinned' && resend) {
+        await telegram.sendAndPinMenu(users[i].chatId, config, { silent: true });
+        counts.resent += 1;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 5 }, worker));
+
+  let msg =
+    `✅ <b>تحديث القوائم خلص</b>\n\n` +
+    `🔄 اتحدّث: ${counts.updated}\n` +
+    `⏭️ كان محدّث أصلًا: ${counts.same}\n` +
+    `📭 مالوش قايمة مثبتة: ${counts.no_pinned}${resend ? ` (اتبعتله قايمة جديدة: ${counts.resent})` : ''}\n` +
+    `🚫 ما اتحدّثش: ${counts.failed}`;
+  if (counts.no_pinned > users.length * 0.5 && !resend) {
+    msg += '\n\n⚠️ معظمهم طالعين "مالوش قايمة مثبتة". لو ده مش متوقع، جرّبي: /updatemenus confirm resend';
+  }
+  await telegram.sendMessage(chatId, msg);
 }
 
 // /stats -> إحصائيات سريعة عن المستخدمين (ليكي إنتي بس). قراءة بس، مفيش أي كتابة.
@@ -920,6 +987,19 @@ module.exports = async (req, res) => {
 
     // 2) رسالة نصية عادية / أمر
     const msg = update.message;
+
+    // صورة/ملف/فيديو/صوت منك إنتي: بنرد عليكي بالكود (file_id) اللي تحطيه في تاب Pinned أو Content
+    if (msg && !msg.text && msg.from && isOwner(msg.from.id)) {
+      const media = describeMedia(msg);
+      if (media) {
+        await telegram.sendMessage(
+          msg.chat.id,
+          `🆔 <b>كود ${media.label}</b>\nحطّيه في خانة content (وtype = <code>${media.type}</code>) في تاب Pinned:\n\n<code>${media.fileId}</code>`
+        );
+      }
+      return res.status(200).send('OK');
+    }
+
     if (!msg || !msg.text) {
       return res.status(200).send('OK');
     }
@@ -941,7 +1021,16 @@ module.exports = async (req, res) => {
       else await rating.handleResultsCommand(chatId);
       return res.status(200).send('OK');
     }
-    if (['/polls', '/testpoll', '/sendpoll', '/pollresults'].includes(cmd) && polls && isOwner(telegramId)) {
+    // لو الملف بتاع الأمر مش مرفوع على GitHub، نقولك بدل ما البوت يسكت
+    if (isOwner(telegramId) && !polls && ['/polls', '/testpoll', '/sendpoll', '/pollresults', '/sharepoll'].includes(cmd)) {
+      await telegram.sendMessage(chatId, '⚠️ أوامر الاستفتاءات محتاجة ملف <b>lib/polls.js</b> على GitHub ومش لاقيه. ارفعيه في فولدر lib وانتظري Vercel يبقى Ready.');
+      return res.status(200).send('OK');
+    }
+    if (isOwner(telegramId) && !broadcast && cmd === '/broadcast') {
+      await telegram.sendMessage(chatId, '⚠️ أمر /broadcast محتاج ملف <b>lib/broadcast.js</b> على GitHub ومش لاقيه. ارفعيه في فولدر lib وانتظري Vercel يبقى Ready.');
+      return res.status(200).send('OK');
+    }
+    if (['/polls', '/testpoll', '/sendpoll', '/pollresults', '/sharepoll'].includes(cmd) && polls && isOwner(telegramId)) {
       await polls.handleCommand(cmd, text.split(/\s+/).slice(1), chatId);
       return res.status(200).send('OK');
     }
@@ -957,6 +1046,33 @@ module.exports = async (req, res) => {
       if (cmd === '/inactive') await handleOwnerInactive(chatId);
       else if (cmd === '/warn') await handleOwnerWarn(chatId);
       else await handleOwnerCleanup(chatId, cmdArg);
+      return res.status(200).send('OK');
+    }
+    if (cmd === '/updatemenus' && isOwner(telegramId)) {
+      await handleOwnerUpdateMenus(chatId, text.split(/\s+/).slice(1));
+      return res.status(200).send('OK');
+    }
+    // /exam -> قايمة صفحات الاختبارات | /exam 22 -> يبعتلك اختبارات صفحة 22 (تجربة)
+    if (cmd === '/exam' && isOwner(telegramId)) {
+      sheets.clearTabCache();
+      const page = parseInt(cmdArg, 10);
+      if (!page) {
+        const all = await sheets.listExams();
+        if (all === null) {
+          await telegram.sendMessage(chatId, 'تاب Exams مش موجود في الشيت لسه. أعمليه وفي صفه الأول: page_number | title | url | intro 🌿');
+        } else if (all.length === 0) {
+          await telegram.sendMessage(chatId, 'مفيش اختبارات صالحة في تاب Exams (لازم page_number وtitle ورابط بيبدأ بـ https) 🌿');
+        } else {
+          const byPage = new Map();
+          for (const e of all) byPage.set(e.page, (byPage.get(e.page) || 0) + 1);
+          const lines = [...byPage.entries()].sort((a, b) => a[0] - b[0]).map(([p, n]) => `• صفحة ${p}: ${n}`);
+          await telegram.sendMessage(chatId, `🎯 <b>الاختبارات (${all.length}):</b>\n${lines.join('\n')}\n\nلتجربة صفحة: /exam رقم_الصفحة`);
+        }
+      } else {
+        const exams = await sheets.getExamsForPage(page);
+        if (exams.length === 0) await telegram.sendMessage(chatId, `مفيش اختبارات صالحة لصفحة ${page} 🌿`);
+        else await sendExamLinks(chatId, exams);
+      }
       return res.status(200).send('OK');
     }
     if (cmd === '/stats' && isOwner(telegramId)) {
