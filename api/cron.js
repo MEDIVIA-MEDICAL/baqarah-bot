@@ -15,7 +15,7 @@
 
 const sheets = require('../lib/sheets');
 const telegram = require('../lib/telegram');
-const { sendNewPageDay, progressAfterNewPage } = require('../lib/daily');
+const { sendNewPageDay, progressAfterNewPage, sendExamLinks } = require('../lib/daily');
 
 // waitUntil بتخلي Vercel يكمّل شغل الدفعة في الخلفية بعد ما الرد يترجّع (مكتبة @vercel/functions).
 // لو المكتبة مش متثبتة لأي سبب، الكرون يشتغل عادي من غير تسلسل الدفعات.
@@ -75,6 +75,11 @@ function shuffle(array) {
 }
 
 async function sendQuickCheckDay(user) {
+  // اختبارات الأرباع والأحزاب (روابط من تاب Exams): بتتبعت أول ما يبدأ يوم التثبيت للصفحة دي،
+  // قبل أسئلة التثبيت اللي في الشيت (وحتى لو الصفحة مالهاش أسئلة).
+  const exams = await sheets.getExamsForPage(user.currentPage);
+  if (exams.length > 0) await sendExamLinks(user.chatId, exams);
+
   // بنبعت أول سؤال في الصفحة بس. كل ما المستخدم يجاوب، البوت بيبعتله السؤال اللي بعده.
   const quizzes = await sheets.getQuizRowsForPage(user.currentPage);
   if (quizzes.length === 0) {
