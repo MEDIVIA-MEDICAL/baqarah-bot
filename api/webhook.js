@@ -241,13 +241,33 @@ async function handleReviewChoice(telegramId, chatId, choice, callbackQueryId) {
   }
 }
 
+// ---------- حماية من الأزرار القديمة والضغط المتكرر ----------
+const busyButtons = new Set();
+
+async function once(chatId, messageId, fn) {
+  const key = `${chatId}:${messageId}`;
+  if (busyButtons.has(key)) return; // ضغطة تانية على نفس الرسالة وإحنا لسه بنعالج الأولى
+  busyButtons.add(key);
+  try {
+    await fn();
+  } finally {
+    busyButtons.delete(key);
+  }
+}
+
+async function rejectStale(chatId, callbackQueryId, messageId) {
+  await telegram.answerCallbackQuery(callbackQueryId, 'ده سؤال قديم، جاوب على آخر سؤال وصلك 🌿');
+  await telegram.clearKeyboard(chatId, messageId);
+}
+
 // إجابة سؤال اختيارات ضمن يوم المراجعة الكبير
-async function handleReviewAnswer(telegramId, chatId, chosen, callbackQueryId, messageId) {
+async function handleReviewAnswer(telegramId, chatId, asked, chosen, callbackQueryId, messageId) {
   const user = await sheets.getUserProgress(telegramId);
   if (!user || user.reviewQueue.length === 0) return;
 
   const currentEntry = user.reviewQueue[user.reviewQuestionIndex];
   if (!currentEntry) return;
+  if (asked !== currentEntry) return rejectStale(chatId, callbackQueryId, messageId);
   const [page, occurrence] = currentEntry.split(':');
   const quiz = await sheets.getQuizByPageOccurrence(page, parseInt(occurrence, 10));
   if (!quiz) return;
@@ -262,12 +282,13 @@ async function handleReviewAnswer(telegramId, chatId, chosen, callbackQueryId, m
 }
 
 // تأكيد "سمّعتها" لسؤال إكمال الآية جوه يوم المراجعة الكبير
-async function handleReviewDone(telegramId, chatId, callbackQueryId, messageId) {
-  await telegram.answerCallbackQuery(callbackQueryId, '🌿 تمام');
+async function handleReviewDone(telegramId, chatId, asked, callbackQueryId, messageId) {
   const user = await sheets.getUserProgress(telegramId);
   if (!user || user.reviewQueue.length === 0) return;
   const currentEntry = user.reviewQueue[user.reviewQuestionIndex];
   if (!currentEntry) return;
+  if (asked !== currentEntry) return rejectStale(chatId, callbackQueryId, messageId);
+  await telegram.answerCallbackQuery(callbackQueryId, '🌿 تمام');
   const [page, occurrence] = currentEntry.split(':');
   const quiz = await sheets.getQuizByPageOccurrence(page, parseInt(occurrence, 10));
   const header = `🌟 <b>سؤال المراجعة (${user.reviewQuestionIndex + 1}/${user.reviewQueue.length}):</b>\n`;
@@ -280,11 +301,12 @@ async function handleReviewDone(telegramId, chatId, callbackQueryId, messageId) 
 }
 
 // إجابة سؤال اختيارات ضمن اختبار محطة (صفحة 21/41/49 مثلاً) - مفيش إيقاف على النتيجة أبدًا
-async function handleMilestoneAnswer(telegramId, chatId, chosen, callbackQueryId, messageId) {
+async function handleMilestoneAnswer(telegramId, chatId, asked, chosen, callbackQueryId, messageId) {
   const user = await sheets.getUserProgress(telegramId);
   if (!user || user.milestoneQueue.length === 0) return;
 
   const occurrence = user.milestoneQueue[user.milestoneQuestionIndex];
+  if (asked !== String(occurrence)) return rejectStale(chatId, callbackQueryId, messageId);
   if (occurrence === undefined) return;
   const quiz = await sheets.getMilestoneQuizByOccurrence(user.milestonePage, parseInt(occurrence, 10));
   if (!quiz) return;
@@ -951,16 +973,22 @@ module.exports = async (req, res) => {
         const occurrence = parseInt(parts[2], 10) || 0;
         await handleQuickCheckDone(chatId, cq.id, parts[1], occurrence, messageId);
       } else if (type === 'review') {
-        const [, chosen] = parts;
-        await handleReviewAnswer(telegramId, chatId, chosen, cq.id, messageId);
+        const [, page, occurrence, chosen] = parts;
+        await once(chatId, messageId, () =>
+          handleReviewAnswer(telegramId, chatId, `${page}:${occurrence}`, chosen, cq.id, messageId)
+        );
       } else if (type === 'reviewdone') {
-        await handleReviewDone(telegramId, chatId, cq.id, messageId);
+        await once(chatId, messageId, () =>
+          handleReviewDone(telegramId, chatId, `${parts[1]}:${parts[2]}`, cq.id, messageId)
+        );
       } else if (type === 'reviewchoice') {
         const [, choice] = parts;
         await handleReviewChoice(telegramId, chatId, choice, cq.id);
       } else if (type === 'milestone') {
-        const [, chosen] = parts;
-        await handleMilestoneAnswer(telegramId, chatId, chosen, cq.id, messageId);
+        const [, occurrence, chosen] = parts;
+        await once(chatId, messageId, () =>
+          handleMilestoneAnswer(telegramId, chatId, occurrence, chosen, cq.id, messageId)
+        );
       } else if (type === 'rate' && rating) {
         await rating.handleCallback(cq, parts);
       } else if (type === 'pl' && polls) {
